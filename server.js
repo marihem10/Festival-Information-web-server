@@ -276,26 +276,38 @@ function httpsGetJson(url) {
 }
 
 let loggedSampleFailure = false;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function fetchDetailIntro(contentId) {
   const key = encodeURIComponent(config.DATA_GO_KR_API_KEY);
   const url = `https://apis.data.go.kr/B551011/KorService2/detailIntro2?serviceKey=${key}&MobileOS=ETC&MobileApp=BusanNavi&_type=json&contentId=${contentId}&contentTypeId=15`;
-  try {
-    const raw = await httpsGetJson(url);
-    const data = JSON.parse(raw);
-    const item = data.response?.body?.items?.item;
-    const record = Array.isArray(item) ? item[0] : item;
-    if (!record?.eventstartdate && !loggedSampleFailure) {
-      loggedSampleFailure = true;
-      console.log('[server] detailIntro2 날짜 없는 샘플 응답:', raw.slice(0, 400));
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const raw = await httpsGetJson(url);
+      const data = JSON.parse(raw);
+      // 초당 요청 제한(코드 23)에 걸렸으면 쉬었다가 다시 시도
+      if (data.OpenAPI_ServiceResponse?.cmmMsgHeader?.returnReasonCode === '23') {
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(600 * attempt);
+        continue;
+      }
+      const item = data.response?.body?.items?.item;
+      const record = Array.isArray(item) ? item[0] : item;
+      if (!record?.eventstartdate && !loggedSampleFailure) {
+        loggedSampleFailure = true;
+        console.log('[server] detailIntro2 날짜 없는 샘플 응답:', raw.slice(0, 400));
+      }
+      return record || null;
+    } catch (e) {
+      if (!loggedSampleFailure) {
+        loggedSampleFailure = true;
+        console.log('[server] detailIntro2 요청 자체가 실패함(네트워크/파싱 오류):', e.message);
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(400 * attempt);
     }
-    return record || null;
-  } catch (e) {
-    if (!loggedSampleFailure) {
-      loggedSampleFailure = true;
-      console.log('[server] detailIntro2 요청 자체가 실패함(네트워크/파싱 오류):', e.message);
-    }
-    return null;
   }
+  return null;
 }
 
 // 👉 detailIntro2 응답을 우리 필드명으로 매핑하는 공통 함수 - 재시도 때도 똑같이 써서
@@ -322,7 +334,7 @@ function mapDetailFields(item, data) {
   };
 }
 
-async function enrichWithDates(items, concurrency = 15) {
+async function enrichWithDates(items, concurrency = 3) {
   const queue = [...items];
   const results = [];
   async function worker() {
@@ -359,7 +371,7 @@ async function enrichWithDates(items, concurrency = 15) {
         }
       }
     }
-    await Promise.all(Array.from({ length: 5 }, () => retryWorker()));
+    await Promise.all(Array.from({ length: 2 }, () => retryWorker()));
     const recoveredCount = failedIndexes.filter((i) => results[i].eventStartDate).length;
     console.log(`[server] 재시도로 ${recoveredCount}/${failedIndexes.length}건 추가 확보`);
   }
@@ -411,6 +423,7 @@ async function deeplTranslateBatch(texts) {
     // eslint-disable-next-line no-await-in-loop
     const result = await deeplRequest(host, texts);
     if (result.status === 200) { deeplHostOverride = host; return result.body; }
+    console.log(`[server] DeepL(${host}) 응답 status=${result.status} 본문=${String(result.body).slice(0, 100)}`);
     lastResult = result;
   }
   const st = lastResult?.status;
@@ -420,15 +433,27 @@ async function deeplTranslateBatch(texts) {
   throw err;
 }
 
+let googleFailLogged = 0;
 async function googleTranslateOne(text) {
   if (!text || !text.trim()) return text || '';
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ko&tl=ja&dt=t&q=${encodeURIComponent(text)}`;
-  try {
-    const data = JSON.parse(await httpsGetJson(url));
-    return data[0].map((seg) => seg[0]).join('');
-  } catch (e) {
-    return text;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    let raw = '';
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      raw = await httpsGetJson(url);
+      const data = JSON.parse(raw);
+      return data[0].map((seg) => seg[0]).join('');
+    } catch (e) {
+      if (googleFailLogged < 3) {
+        googleFailLogged += 1;
+        console.log(`[server] 구글 번역 실패(${attempt}회차): ${e.message} / 응답 앞부분: ${String(raw).slice(0, 150).replace(/\s+/g, ' ')}`);
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(500 * attempt);
+    }
   }
+  return text;
 }
 
 async function translateItemsToJapanese(items, fields = HUB_TRANSLATABLE_FIELDS) {
@@ -484,7 +509,7 @@ async function translateItemsToJapanese(items, fields = HUB_TRANSLATABLE_FIELDS)
           results[itemIdx][field] = translated;
         }
       }
-      await Promise.all(Array.from({ length: 8 }, () => worker()));
+      await Promise.all(Array.from({ length: 3 }, () => worker()));
     }
   } else {
     const queue = [...Array(flatTexts.length).keys()];
@@ -498,7 +523,7 @@ async function translateItemsToJapanese(items, fields = HUB_TRANSLATABLE_FIELDS)
         results[itemIdx][field] = translated;
       }
     }
-    await Promise.all(Array.from({ length: 8 }, () => worker()));
+    await Promise.all(Array.from({ length: 3 }, () => worker()));
   }
 
   console.log(`[server] 자동번역 완료: 텍스트 ${flatTexts.length}개 중 실패 ${failCount}개`);
