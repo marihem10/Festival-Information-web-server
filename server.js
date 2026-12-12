@@ -173,7 +173,7 @@ function writeExtraCache(extraItems) {
 }
 
 // --- hub API 호출 (main.js와 동일) ---
-function postJson(url, bodyObj) {
+function postJson(url, bodyObj, redirectsLeft = 5) {
   const body = JSON.stringify(bodyObj);
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
@@ -183,9 +183,19 @@ function postJson(url, bodyObj) {
         'Accept': 'application/json',
         'User-Agent': 'Mozilla/5.0',
         'Origin': 'https://api.visitkorea.or.kr',
-        'Referer': 'https://api.visitkorea.or.kr/'
+        'Referer': 'https://api.visitkorea.or.kr/',
+        'Content-Length': Buffer.byteLength(body)
       }
     }, (res) => {
+      // 301/302/307/308 주소 이전 응답이면 Location 주소로 같은 요청을 다시 보냄
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+        let next = new URL(res.headers.location, url).toString();
+        if (next.startsWith('http://')) next = next.replace('http://', 'https://');
+        console.log(`[server] hub 리다이렉트(${res.statusCode}) → ${next}`);
+        res.resume();
+        resolve(postJson(next, bodyObj, redirectsLeft - 1));
+        return;
+      }
       res.setEncoding('utf8');
       let data = '';
       res.on('data', (chunk) => (data += chunk));
